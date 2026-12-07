@@ -302,18 +302,24 @@ def test_strength_sets_are_written_right_after_their_purge(fetch):
     assert [p["fields"]["Reps"] for p in influx.measurement("StrengthExerciseSet")] == [8]
 
 
-@pytest.mark.parametrize("answer", [{"status": "COMPLETE"}, lib_error("local")], ids=["complete", "request-failed"])
-def test_intraday_refresh_request_does_not_cost_the_date(load_fetch, monkeypatch, answer):
+@pytest.mark.parametrize("answer,written", [({"status": "COMPLETE"}, True), ({"status": "SUBMITTED"}, True),
+                                            ({"status": "NO_FILES_FOUND"}, False), (lib_error("local"), True)],
+                         ids=["complete", "submitted", "no-files", "request-failed"])
+def test_intraday_refresh_goes_through_request_reload(load_fetch, monkeypatch, answer, written):
     influx = InfluxRecorder()
     monkeypatch.setattr("time.sleep", lambda seconds: None)
 
     class Refresh(Garmin):
+        reloads, posts = [], []
+
         def connectapi(self, path, **kwargs):
             if "method" in kwargs:  # garminconnect's connectapi is GET-only: _run_request() gets "method" twice
+                Refresh.posts.append(path)
                 raise lib_error("local")
             return {}
 
         def request_reload(self, date_str):
+            Refresh.reloads.append(date_str)
             if isinstance(answer, Exception):
                 raise answer
             return answer
@@ -322,4 +328,37 @@ def test_intraday_refresh_request_does_not_cost_the_date(load_fetch, monkeypatch
             return {"heartRateValues": [[1_756_700_000_000, 60]]}
     m = load_fetch(env={"FETCH_SELECTION": "heartrate", "REQUEST_INTRADAY_DATA_REFRESH": "True"}, garmin=Refresh(), influx=influx)
     m.daily_fetch_write("2026-09-01")  # older than IGNORE_INTRADAY_DATA_REFRESH_DAYS (30) on the harness clock
-    assert influx.measurement("HeartRateIntraday")
+    assert Refresh.reloads == ["2026-09-01"] and Refresh.posts == []
+    assert bool(influx.measurement("HeartRateIntraday")) is written
+
+
+@pytest.mark.parametrize("endpoint,selection", [
+    ("get_lifestyle_logging_data", "lifestyle"), ("get_lactate_threshold", "lactate_threshold"),
+    ("get_activity_exercise_sets", "activity"), ("get_activity_hr_in_timezones", "activity")])
+def test_failures_caught_inside_a_fetcher_are_counted(fetch, endpoint, selection):
+    garmin = raising(endpoint, lib_error("403"))
+    garmin.get_activities_by_date = lambda start, end: [
+        {"activityId": 5, "startTimeGMT": "2026-11-20 18:00:00", "activityType": {"typeKey": "strength_training"}}]
+    m = fetch(garmin, selection=selection)
+    before = m.metric_failures
+    m.daily_fetch_write(DATE)
+    assert m.metric_failures > before
+
+
+@pytest.mark.parametrize("endpoint,selection", [("get_lifestyle_logging_data", "heartrate,lifestyle"), ("get_stats", "daily_avg,heartrate")],
+                         ids=["caught-inside-lifestyle", "daily-summary"])
+def test_a_date_with_a_failed_metric_is_not_counted_as_fetched(fetch, endpoint, selection):
+    garmin = raising(endpoint, lib_error("403"))
+    garmin.get_heart_rates = lambda date_str: {"heartRateValues": [[1_763_600_000_000, 60]]}
+    influx = InfluxRecorder()
+    m = fetch(garmin, selection=selection, influx=influx)
+    assert DATE not in m.fetch_write_bulk(DATE, DATE)
+    assert influx.measurement("HeartRateIntraday"), "the other metrics are still written"
+
+
+def test_a_bulk_run_lists_the_dates_not_complete(load_fetch, capsys):
+    garmin = raising("get_lifestyle_logging_data", lib_error("403"))
+    with pytest.raises(SystemExit):
+        load_fetch(env={"FETCH_SELECTION": "lifestyle", "MANUAL_START_DATE": "2026-11-19", "MANUAL_END_DATE": "2026-11-20"},
+                   garmin=garmin, as_main=True)
+    assert "Not complete (a metric failed or the date was skipped) : 2026-11-19, 2026-11-20" in capsys.readouterr().out

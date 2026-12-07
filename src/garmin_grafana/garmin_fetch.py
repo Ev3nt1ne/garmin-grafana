@@ -284,7 +284,11 @@ def is_transport_error(err):
         return status >= 500
     return any(isinstance(e, (requests.exceptions.ConnectionError, requests.exceptions.Timeout)) for e in _error_chain(err))
 
-metric_failures = 0 # metrics that failed so far (guarded), so fetch_write_bulk can keep their date pending
+metric_failures = 0 # metrics (or parts of one) that failed so far: guarded() and the fetchers' own handlers count here
+
+def count_metric_failure():
+    global metric_failures
+    metric_failures += 1
 
 def guarded(metric, date_str, fetch, *args):
     """Run one metric's fetch; if it fails, log an error naming the metric and return [] so the date's other metrics still run.
@@ -292,9 +296,8 @@ def guarded(metric, date_str, fetch, *args):
     "No data" (Garmin answering null or empty) is not a failure: the fetch functions return [] for it themselves,
     and garminconnect's own "No ... received" errors (see is_no_data) are logged as INFO.
     Transport errors (see is_transport_error) are raised unchanged, so fetch_write_bulk can retry or skip the date.
-    A failure is counted in metric_failures: the live loop fetches the date again (see fetch_write_bulk).
+    A failure is counted (count_metric_failure): the live loop fetches the date again (see fetch_write_bulk).
     """
-    global metric_failures
     try:
         return fetch(*args)
     except Exception as err:
@@ -303,7 +306,7 @@ def guarded(metric, date_str, fetch, *args):
         if is_no_data(err):
             logging.info(f"No data : {metric} for date {date_str} ({err})")
             return []
-        metric_failures += 1
+        count_metric_failure()
         logging.error(f"Failed : {metric} for date {date_str} - not written, the other metrics continue ({type(err).__name__}: {err})", exc_info=True)
         return []
 
@@ -345,6 +348,7 @@ def fetch_stats(date_str):
         if is_no_data(err):
             logging.info(f"No daily summary from Garmin for date {date_str}")
         else:
+            count_metric_failure()
             logging.error(f"Failed : daily summary for date {date_str} - time zone from USER_TIMEZONE or UTC, the other metrics continue ({type(err).__name__}: {err})", exc_info=True)
         return {}
 
@@ -1040,6 +1044,7 @@ def get_strength_training_data(strength_activity_id_dict):
         except Exception as err:
             if is_transport_error(err):
                 raise
+            count_metric_failure()
             logging.error(f"Failed to fetch exercise sets for activity {activity_id}: {err}")
 
         if exercise_set_points is not None:
@@ -1079,6 +1084,7 @@ def get_strength_training_data(strength_activity_id_dict):
         except Exception as err:
             if is_transport_error(err):
                 raise
+            count_metric_failure()
             logging.error(f"Failed to fetch HR zones for activity {activity_id}: {err}")
 
     return points_list
@@ -1536,6 +1542,7 @@ def get_lactate_threshold(date_str, day=None):
             # A lactate threshold failure should not skip the rest of the day's metrics
             if is_transport_error(err):
                 raise
+            count_metric_failure()
             logging.error(f"Failed to fetch Lactate Threshold ({ltsport}) for date {date_str}: {err}")
             continue
 
@@ -1762,6 +1769,7 @@ def get_gear_data(date_str, day=None):
     except Exception as err:
         if is_transport_error(err):
             raise
+        count_metric_failure()
         logging.error(f"Failed to fetch the gear data: {err}")
         return []
 
@@ -1925,6 +1933,7 @@ def get_lifestyle_data(date_str, day=None):
     except Exception as e:
         if is_transport_error(e):
             raise
+        count_metric_failure()
         logging.error(f"Failed to fetch Lifestyle Journaling data for date {date_str}: {e}")
     
     return points_list
@@ -2036,7 +2045,7 @@ def fetch_write_bulk(start_date_str, end_date_str):
                 failures_before = metric_failures
                 day = daily_fetch_write(current_date)
                 if metric_failures > failures_before:
-                    logging.warning(f"Date {current_date} : {metric_failures - failures_before} metric(s) failed - the date stays pending and is fetched again")
+                    logging.warning(f"Date {current_date} : {metric_failures - failures_before} metric(s) failed - not counted as fetched (the live loop fetches it again)")
                 else:
                     fetched_days[current_date] = day
                 # Reset consecutive 500 error counter on successful fetch
@@ -2178,7 +2187,10 @@ if __name__ == "__main__":
 
     # %%
     if MANUAL_START_DATE:
-        fetch_write_bulk(MANUAL_START_DATE, MANUAL_END_DATE)
+        fetched_days = fetch_write_bulk(MANUAL_START_DATE, MANUAL_END_DATE)
+        incomplete = sorted(d for d in iter_days(MANUAL_START_DATE, MANUAL_END_DATE) if d not in fetched_days)
+        if incomplete:
+            logging.warning(f"Not complete (a metric failed or the date was skipped) : {', '.join(incomplete)} - run the bulk update again for these dates")
         logging.info(f"Bulk update success : Fetched all available health metrics for date range {MANUAL_START_DATE} to {MANUAL_END_DATE}")
         exit(0)
     else:
