@@ -242,20 +242,50 @@ def _is_http_status_error(err, status_code):
         return True
     return re.search(rf"\b{status_code}\b", str(err)) is not None
 
-def is_transport_error(err):
-    """True for the errors fetch_write_bulk retries or handles for the whole date: rate limit, login, network, HTTP.
+# garminconnect raises GarminConnectConnectionError with one of these messages for some empty answers instead of returning them
+NO_DATA_MESSAGES = ("No data received from server", "No device solar input data received", "No heart rate data received",
+                    "No floors data received", "No activities count data received")
 
-    A 404 (GarminConnectNotFoundError) is not one of them: it belongs to the one endpoint that answered it.
+def _error_chain(err):
+    seen = set()
+    while err is not None and id(err) not in seen:
+        seen.add(id(err))
+        yield err
+        err = err.__cause__ or err.__context__
+
+def _http_status(err):
+    """HTTP status of err or of an error in its cause chain (garminconnect wraps the HTTP error), else None."""
+    for e in _error_chain(err):
+        status = getattr(getattr(e, "response", None), "status_code", None)
+        if isinstance(status, int):
+            return status
+    return None
+
+def is_no_data(err):
+    """True for garminconnect's error for an empty answer (see NO_DATA_MESSAGES): no data, not a failure."""
+    return isinstance(err, GarminConnectConnectionError) and _http_status(err) is None and str(err) in NO_DATA_MESSAGES
+
+def is_transport_error(err):
+    """True for the errors fetch_write_bulk retries or handles for the whole date: rate limit, login, a 5xx, a network failure.
+
+    garminconnect reports every failure as GarminConnectConnectionError, so the HTTP status (or a network error in the
+    cause chain) decides. A 4xx (404 included), an empty answer the library raises for, or a response it could not
+    handle belongs to the one endpoint that answered it.
     """
-    if isinstance(err, GarminConnectNotFoundError):
+    if isinstance(err, (GarminConnectTooManyRequestsError, GarminConnectAuthenticationError)):
+        return True
+    if not isinstance(err, (GarminConnectConnectionError, requests.exceptions.RequestException)):
         return False
-    return isinstance(err, (GarminConnectTooManyRequestsError, GarminConnectAuthenticationError,
-                            GarminConnectConnectionError, requests.exceptions.RequestException))
+    status = _http_status(err)
+    if status is not None:
+        return status >= 500
+    return any(isinstance(e, (requests.exceptions.ConnectionError, requests.exceptions.Timeout)) for e in _error_chain(err))
 
 def guarded(metric, date_str, fetch, *args):
     """Run one metric's fetch; if it fails, log an error naming the metric and return [] so the date's other metrics still run.
 
-    "No data" (Garmin answering null or empty) is not a failure: the fetch functions return [] for it themselves.
+    "No data" (Garmin answering null or empty) is not a failure: the fetch functions return [] for it themselves,
+    and garminconnect's own "No ... received" errors (see is_no_data) are logged as INFO.
     Transport errors (see is_transport_error) are raised unchanged, so fetch_write_bulk can retry or skip the date.
     """
     try:
@@ -263,6 +293,9 @@ def guarded(metric, date_str, fetch, *args):
     except Exception as err:
         if is_transport_error(err):
             raise
+        if is_no_data(err):
+            logging.info(f"No data : {metric} for date {date_str} ({err})")
+            return []
         logging.error(f"Failed : {metric} for date {date_str} - not written, the other metrics continue ({type(err).__name__}: {err})", exc_info=True)
         return []
 
@@ -938,7 +971,8 @@ def get_strength_training_data(strength_activity_id_dict):
 
         if exercise_set_points is not None:
             if purge_existing_strength_exercise_sets(activity_id):
-                points_list.extend(exercise_set_points)
+                # written now: the stored sets were just deleted, and a later error (HR zones, the next activity) must not leave them missing
+                write_points_to_influxdb(exercise_set_points)
             else:
                 logging.warning(
                     f"Skipped : StrengthExerciseSet refresh for activity {activity_id} because stale rows could not be purged"
@@ -1813,9 +1847,19 @@ def get_lifestyle_data(date_str):
 
 
 # %%
+def request_intraday_refresh(date_str):
+    """Ask Garmin to bring an archived date's intraday data back; its status, or "Unknown" if the request itself failed."""
+    try:
+        return (garmin_obj.request_reload(date_str) or {}).get("status", "Unknown")
+    except Exception as err:
+        if is_transport_error(err):
+            raise
+        logging.info(f"Intraday data refresh request failed for date {date_str}: {err}")
+        return "Unknown"
+
 def daily_fetch_write(date_str):
     if REQUEST_INTRADAY_DATA_REFRESH and (datetime.strptime(date_str, "%Y-%m-%d") <= (datetime.today() - timedelta(days=IGNORE_INTRADAY_DATA_REFRESH_DAYS))):
-        data_refresh_response = (garmin_obj.connectapi(f"wellness-service/wellness/epoch/request/{date_str}", method="POST") or {}).get("status", "Unknown")
+        data_refresh_response = request_intraday_refresh(date_str)
         logging.info(f"Intraday data refresh request status: {data_refresh_response}")
         if data_refresh_response == "SUBMITTED":
             logging.info(f"Waiting 10 seconds for refresh request to process...")
@@ -1828,7 +1872,7 @@ def daily_fetch_write(date_str):
         elif data_refresh_response == "DENIED":
             logging.info(f"Daily refresh limit reached. Pausing script for 24 hours to ensure Intraday data fetching. Disable REQUEST_INTRADAY_DATA_REFRESH to avoid this!")
             time.sleep(86500)
-            data_refresh_response = (garmin_obj.connectapi(f"wellness-service/wellness/epoch/request/{date_str}", method="POST") or {}).get("status", "Unknown")
+            data_refresh_response = request_intraday_refresh(date_str)
             logging.info(f"Intraday data refresh request status: {data_refresh_response}")
             logging.info(f"Waiting 10 seconds...")
             time.sleep(10)

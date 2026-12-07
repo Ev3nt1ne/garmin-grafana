@@ -210,3 +210,116 @@ def test_one_broken_activity_does_not_cost_the_others(fetch, caplog, monkeypatch
     assert len(influx.measurement("ActivitySummary")) == 4  # start and END point for each
     errors = [r.getMessage() for r in caplog.records if r.levelno >= logging.ERROR]
     assert len(errors) == 1 and "activity 1" in errors[0]
+
+
+# ---------------------------------------------------------------- errors shaped like garminconnect 0.3.21 raises them
+from garminconnect import GarminConnectConnectionError
+
+
+def lib_error(kind):
+    """GarminConnectConnectionError as garminconnect's _handle_api_errors builds it (or as an endpoint raises it)."""
+    if kind == "no data":
+        return GarminConnectConnectionError("No data received from server")
+    if kind == "solar no data":
+        return GarminConnectConnectionError("No device solar input data received")
+    if kind in ("500", "403"):
+        err = GarminConnectConnectionError(f"API call HTTP error: API Error {kind}")
+        err.response = type("Response", (), {"status_code": int(kind)})()
+        return err
+    cause = requests.exceptions.ConnectionError("reset") if kind == "network" else TypeError("unexpected keyword")
+    err = GarminConnectConnectionError(f"Connection error: {cause}")
+    err.__cause__ = cause
+    return err
+
+
+@pytest.mark.parametrize("kind,transport,no_data", [
+    ("500", True, False), ("network", True, False), ("403", False, False),
+    ("local", False, False), ("no data", False, True), ("solar no data", False, True)])
+def test_library_errors_are_classified(fetch, kind, transport, no_data):
+    m = fetch(Garmin())
+    assert m.is_transport_error(lib_error(kind)) is transport
+    assert m.is_no_data(lib_error(kind)) is no_data
+
+
+@pytest.mark.parametrize("kind", ["500", "network"])
+def test_library_transport_errors_reach_the_retry_logic(fetch, kind):
+    m = fetch(raising("get_sleep_data", lib_error(kind)))
+    with pytest.raises(GarminConnectConnectionError):
+        m.daily_fetch_write(DATE)
+
+
+def test_a_500_is_retried_by_fetch_write_bulk(fetch):
+    influx = InfluxRecorder()
+
+    class FlakyHR(Garmin):
+        hr_calls = 0
+
+        def get_heart_rates(self, date_str):
+            FlakyHR.hr_calls += 1
+            if FlakyHR.hr_calls == 1:
+                raise lib_error("500")
+            return {"heartRateValues": [[1_763_600_000_000, 60]]}
+    m = fetch(FlakyHR(), selection="heartrate", influx=influx)
+    m.fetch_write_bulk(DATE, DATE)
+    assert FlakyHR.hr_calls == 2 and influx.measurement("HeartRateIntraday")
+
+
+@pytest.mark.parametrize("endpoint,kind,later", [
+    ("get_stats", "no data", "HeartRateIntraday"),
+    ("get_device_solar_data", "solar no data", "LifestyleJournal")])
+def test_library_empty_answers_are_no_data(fetch, caplog, endpoint, kind, later):
+    influx = InfluxRecorder()
+    garmin = raising(endpoint, lib_error(kind))
+    garmin.get_heart_rates = lambda date_str: {"heartRateValues": [[1_763_600_000_000, 60]]}
+    garmin.get_lifestyle_logging_data = lambda date_str: {"dailyLogsReport": [{"name": "Coffee", "logStatus": "YES"}]}
+    m = fetch(garmin, influx=influx)
+    m.daily_fetch_write(DATE)
+    assert influx.measurement(later)
+    assert not [r for r in caplog.records if r.levelno >= logging.ERROR]
+
+
+def test_strength_sets_are_written_right_after_their_purge(fetch):
+    influx = InfluxRecorder()
+
+    class Strength(Garmin):
+        sets_fetched = False
+
+        def get_activities_by_date(self, start, end):
+            return [{"activityId": 5, "startTimeGMT": "2026-11-20 18:00:00", "activityType": {"typeKey": "strength_training"}}]
+
+        def get_activity_exercise_sets(self, activity_id):
+            self.sets_fetched = True
+            return {"exerciseSets": [{"setType": "ACTIVE", "repetitionCount": 8, "weight": 40000,
+                                      "exercises": [{"category": "SQUAT", "name": "BACK_SQUAT"}]}]}
+
+        def get_activity_hr_in_timezones(self, activity_id):
+            if self.sets_fetched:  # the HR zones call after the purge fails with a network error
+                raise lib_error("network")
+            return []
+    m = fetch(Strength(), selection="activity", influx=influx)
+    with pytest.raises(GarminConnectConnectionError):
+        m.daily_fetch_write(DATE)
+    assert [p["fields"]["Reps"] for p in influx.measurement("StrengthExerciseSet")] == [8]
+
+
+@pytest.mark.parametrize("answer", [{"status": "COMPLETE"}, lib_error("local")], ids=["complete", "request-failed"])
+def test_intraday_refresh_request_does_not_cost_the_date(load_fetch, monkeypatch, answer):
+    influx = InfluxRecorder()
+    monkeypatch.setattr("time.sleep", lambda seconds: None)
+
+    class Refresh(Garmin):
+        def connectapi(self, path, **kwargs):
+            if "method" in kwargs:  # garminconnect's connectapi is GET-only: _run_request() gets "method" twice
+                raise lib_error("local")
+            return {}
+
+        def request_reload(self, date_str):
+            if isinstance(answer, Exception):
+                raise answer
+            return answer
+
+        def get_heart_rates(self, date_str):
+            return {"heartRateValues": [[1_756_700_000_000, 60]]}
+    m = load_fetch(env={"FETCH_SELECTION": "heartrate", "REQUEST_INTRADAY_DATA_REFRESH": "True"}, garmin=Refresh(), influx=influx)
+    m.daily_fetch_write("2026-09-01")  # older than IGNORE_INTRADAY_DATA_REFRESH_DAYS (30) on the harness clock
+    assert influx.measurement("HeartRateIntraday")
