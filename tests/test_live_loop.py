@@ -136,16 +136,25 @@ def test_steady_zone_fetches_the_same_dates_as_before(load_fetch, monkeypatch):
     assert_last_hour_of_day_written(garmin, influx, "2026-01-10")
 
 
-def test_a_date_that_fails_to_fetch_stays_pending(load_fetch, monkeypatch):
-    # The first fetch after 10 Jan ended fails for 10 Jan (connection error after the library's retries):
-    # 10 Jan must be fetched again on the next upload, not counted as complete.
+def network_error():
+    """A network failure as garminconnect raises it after its own retries."""
+    import requests
     from garminconnect import GarminConnectConnectionError
+    err = GarminConnectConnectionError("Connection error: reset")
+    err.__cause__ = requests.exceptions.ConnectionError("reset")
+    return err
+
+
+@pytest.mark.parametrize("failure", [network_error, lambda: ValueError("unexpected shape")], ids=["network", "metric-only"])
+def test_a_date_that_fails_to_fetch_stays_pending(load_fetch, monkeypatch, failure):
+    # The first fetch after 10 Jan ended fails for 10 Jan (the whole date on a network error, only the
+    # heart rate on a metric-only error): 10 Jan must be fetched again on the next upload, not counted as complete.
 
     class FailingOnce(LoopGarmin):
         def get_heart_rates(self, date_str):
             if date_str == "2026-01-10" and self.index == 2:
                 self._log("get_heart_rates", date_str, self.index)
-                raise GarminConnectConnectionError("Connection error: reset")
+                raise failure()
             return super().get_heart_rates(date_str)
 
     # The failing upload is after 11 Jan 12:00 UTC, the latest end any zone's 10 Jan can have.

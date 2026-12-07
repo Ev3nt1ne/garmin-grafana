@@ -9,6 +9,7 @@ can be run against the unmodified upstream file.
 """
 import datetime as _dt
 import importlib.util
+import logging
 import os
 import socket
 import sys
@@ -243,10 +244,14 @@ def load_fetch(monkeypatch, tmp_path):
         spec = importlib.util.spec_from_file_location(name, module_path or MODULE_PATH)
         module = importlib.util.module_from_spec(spec)
         sys.modules["datetime"] = shim
+        handlers_before = logging.root.handlers[:]  # the module removes every root handler, pytest's caplog included
         try:
             spec.loader.exec_module(module)
         finally:
             sys.modules["datetime"] = real_datetime_module
+            for handler in handlers_before:
+                if handler not in logging.root.handlers:
+                    logging.root.addHandler(handler)
         module.garmin_obj = garmin
         return module
     return _load

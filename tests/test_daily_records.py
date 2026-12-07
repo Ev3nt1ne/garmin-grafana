@@ -168,7 +168,9 @@ def test_legacy_points_are_the_old_points_plus_two_fields(load_fetch, upstream_m
         fields = {k: v for k, v in p["fields"].items() if k not in NEW_FIELDS}
         stripped.append({**p, "fields": fields})
     assert stripped == old_influx.points
-    assert new_garmin.calls == old_garmin.calls  # same Garmin requests, same order
+    # same Garmin requests, same order, except upstream's second get_stress_data of each date (null-safety reads it once)
+    old_calls = [c for i, c in enumerate(old_garmin.calls) if not (c[0] == "get_stress_data" and i and old_garmin.calls[i - 1] == c)]
+    assert new_garmin.calls == old_calls
     tagged = {p["measurement"] for p in new_influx.points if "calendarDate" in p["fields"]}
     assert tagged == set(DATE_LEVEL) | {"SleepSummary"}
 
