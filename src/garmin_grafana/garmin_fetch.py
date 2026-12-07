@@ -281,12 +281,19 @@ def is_transport_error(err):
         return status >= 500
     return any(isinstance(e, (requests.exceptions.ConnectionError, requests.exceptions.Timeout)) for e in _error_chain(err))
 
+metric_failures = 0 # metrics (or parts of one) that failed so far: guarded() and the fetchers' own handlers count here
+
+def count_metric_failure():
+    global metric_failures
+    metric_failures += 1
+
 def guarded(metric, date_str, fetch, *args):
     """Run one metric's fetch; if it fails, log an error naming the metric and return [] so the date's other metrics still run.
 
     "No data" (Garmin answering null or empty) is not a failure: the fetch functions return [] for it themselves,
     and garminconnect's own "No ... received" errors (see is_no_data) are logged as INFO.
     Transport errors (see is_transport_error) are raised unchanged, so fetch_write_bulk can retry or skip the date.
+    A failure is counted (count_metric_failure).
     """
     try:
         return fetch(*args)
@@ -296,6 +303,7 @@ def guarded(metric, date_str, fetch, *args):
         if is_no_data(err):
             logging.info(f"No data : {metric} for date {date_str} ({err})")
             return []
+        count_metric_failure()
         logging.error(f"Failed : {metric} for date {date_str} - not written, the other metrics continue ({type(err).__name__}: {err})", exc_info=True)
         return []
 
@@ -967,6 +975,7 @@ def get_strength_training_data(strength_activity_id_dict):
         except Exception as err:
             if is_transport_error(err):
                 raise
+            count_metric_failure()
             logging.error(f"Failed to fetch exercise sets for activity {activity_id}: {err}")
 
         if exercise_set_points is not None:
@@ -1006,6 +1015,7 @@ def get_strength_training_data(strength_activity_id_dict):
         except Exception as err:
             if is_transport_error(err):
                 raise
+            count_metric_failure()
             logging.error(f"Failed to fetch HR zones for activity {activity_id}: {err}")
 
     return points_list
@@ -1462,6 +1472,7 @@ def get_lactate_threshold(date_str):
             # A lactate threshold failure should not skip the rest of the day's metrics
             if is_transport_error(err):
                 raise
+            count_metric_failure()
             logging.error(f"Failed to fetch Lactate Threshold ({ltsport}) for date {date_str}: {err}")
             continue
 
@@ -1683,6 +1694,7 @@ def get_gear_data(date_str):
     except Exception as err:
         if is_transport_error(err):
             raise
+        count_metric_failure()
         logging.error(f"Failed to fetch the gear data: {err}")
         return []
 
@@ -1841,6 +1853,7 @@ def get_lifestyle_data(date_str):
     except Exception as e:
         if is_transport_error(e):
             raise
+        count_metric_failure()
         logging.error(f"Failed to fetch Lifestyle Journaling data for date {date_str}: {e}")
     
     return points_list
