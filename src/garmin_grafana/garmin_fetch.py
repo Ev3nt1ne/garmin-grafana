@@ -2114,22 +2114,26 @@ def first_incomplete_date(start_date_str, end_date_str, fetched_days, last_watch
 
     A date is complete once it was fetched with the watch's last upload at or after the end of that date
     in the watch's zone. If that end is unknown, D+1 12:00 UTC is used: the latest any zone's midnight can be.
-    A date missing from fetched_days failed to fetch and stays pending, until it has failed
-    MAX_FAILED_FETCHES_PER_DATE times in a row (counted in failures): then it is given up with a warning.
+    A date missing from fetched_days failed to fetch and stays pending. Once the date is over in every zone
+    (D+1 12:00 UTC: its own end is unknown after a failure), its failed fetches are counted in failures, and
+    after MAX_FAILED_FETCHES_PER_DATE in a row it is given up with a warning. Failures while the date is
+    still running are not counted, so a date is never given up before its last hours were tried.
     """
     failures = failed_fetches if failures is None else failures
+    def latest_end(date_str):
+        return (datetime.strptime(date_str, "%Y-%m-%d") + timedelta(days=1, hours=12)).replace(tzinfo=pytz.UTC)
     for date_str in iter_days(start_date_str, end_date_str):
         if date_str in fetched_days:
             failures.pop(date_str, None)
-        else:
+        elif last_watch_sync_time_UTC >= latest_end(date_str):
             failures[date_str] = failures.get(date_str, 0) + 1
     for date_str in sorted(iter_days(start_date_str, end_date_str)):
         if date_str not in fetched_days:
-            if failures[date_str] < MAX_FAILED_FETCHES_PER_DATE:
+            if failures.get(date_str, 0) < MAX_FAILED_FETCHES_PER_DATE:
                 return date_str
             logging.warning(f"Giving up on date {date_str} after {failures.pop(date_str)} failed fetches in a row - fetch it again with MANUAL_START_DATE")
             continue
-        day_end_utc = (fetched_days.get(date_str) or {}).get("day_end_utc") or (datetime.strptime(date_str, "%Y-%m-%d") + timedelta(days=1, hours=12)).replace(tzinfo=pytz.UTC)
+        day_end_utc = (fetched_days.get(date_str) or {}).get("day_end_utc") or latest_end(date_str)
         if last_watch_sync_time_UTC < day_end_utc:
             return date_str
     return (datetime.strptime(end_date_str, "%Y-%m-%d") + timedelta(days=1)).strftime('%Y-%m-%d')
