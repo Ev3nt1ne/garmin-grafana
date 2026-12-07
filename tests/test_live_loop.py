@@ -154,3 +154,45 @@ def test_a_date_that_fails_to_fetch_stays_pending(load_fetch, monkeypatch):
     run_loop(load_fetch, monkeypatch, garmin, influx, {})
     assert "2026-01-10" in hr_dates_per_upload(garmin)[3], hr_dates_per_upload(garmin)
     assert "2026-01-10T22:45:00+00:00" in {p["time"] for p in influx.measurement("HeartRateIntraday")}
+
+
+def _connection_error():
+    import requests
+    from garminconnect import GarminConnectConnectionError
+    err = GarminConnectConnectionError("Connection error: reset")
+    err.__cause__ = requests.exceptions.ConnectionError("reset")
+    return err
+
+
+def test_a_date_that_always_fails_is_given_up_after_the_limit(load_fetch, monkeypatch, capsys):
+    # 10 Jan fails on every fetch. Once it is over everywhere (11 Jan 12:00 UTC) it is tried on exactly
+    # MAX_FAILED_FETCHES_PER_DATE uploads, given up with one warning, and not fetched again.
+    class AlwaysFailing(LoopGarmin):
+        def get_heart_rates(self, date_str):
+            if date_str == "2026-01-10":
+                self._log("get_heart_rates", date_str, self.index)
+                raise _connection_error()
+            return super().get_heart_rates(date_str)
+
+    uploads = [utc(2026, 1, 10, 8), utc(2026, 1, 10, 22, 30)] + [utc(2026, 1, 11, 13 + k) for k in range(11)] + [utc(2026, 1, 12, 9)]
+    garmin, influx = AlwaysFailing(home_offset, uploads, SimClock(None)), InfluxRecorder(last_hr_time="2026-01-10T07:00:00Z")
+    run_loop(load_fetch, monkeypatch, garmin, influx, {})
+    after_its_end = [i for i, dates in enumerate(hr_dates_per_upload(garmin)) if "2026-01-10" in dates and uploads[i] >= utc(2026, 1, 11, 12)]
+    assert len(after_its_end) == 10, hr_dates_per_upload(garmin)
+    assert capsys.readouterr().out.count("Giving up on date 2026-01-10") == 1  # the loop logs through the module's own stdout handler
+
+
+def test_failures_while_the_day_runs_do_not_give_it_up(load_fetch, monkeypatch):
+    # 10 Jan fails on every upload during the day, 10 of them (the last one before midnight would reach the
+    # give-up limit), then works: its last hours must still be fetched after midnight.
+    class FailingAllDay(LoopGarmin):
+        def get_heart_rates(self, date_str):
+            if date_str == "2026-01-10" and self.upload < utc(2026, 1, 10, 23):
+                self._log("get_heart_rates", date_str, self.index)
+                raise _connection_error()
+            return super().get_heart_rates(date_str)
+
+    uploads = [utc(2026, 1, 10, 8)] + [utc(2026, 1, 10, 9 + k) for k in range(9)] + [utc(2026, 1, 11, 7), utc(2026, 1, 11, 9)]
+    garmin, influx = FailingAllDay(home_offset, uploads, SimClock(None)), InfluxRecorder(last_hr_time="2026-01-10T07:00:00Z")
+    run_loop(load_fetch, monkeypatch, garmin, influx, {})
+    assert_last_hour_of_day_written(garmin, influx, "2026-01-10")
