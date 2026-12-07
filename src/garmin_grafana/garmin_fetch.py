@@ -268,6 +268,20 @@ def write_points_to_influxdb(points):
 
 # %%
 # Time zone of a calendar date (see DAILY_RECORD_TIME and upstream issue #185)
+def fetch_stats(date_str):
+    """get_stats of one date, or {} when Garmin has no daily summary for it.
+
+    garminconnect raises GarminConnectConnectionError("No data received from server") for an empty
+    answer instead of returning it; the date's other metrics must still be fetched then.
+    """
+    try:
+        return garmin_obj.get_stats(date_str) or {}
+    except GarminConnectConnectionError as err:
+        if str(err) != "No data received from server":
+            raise
+        logging.info(f"No daily summary from Garmin for date {date_str}")
+        return {}
+
 def utc_now():
     return datetime.now(pytz.UTC)
 
@@ -312,9 +326,9 @@ def day_fields(day):
 def get_daily_stats(date_str, stats_json=None, day=None):
     points_list = []
     if stats_json is None:
-        stats_json = garmin_obj.get_stats(date_str)
+        stats_json = fetch_stats(date_str)
     day = day or get_day_context(date_str, stats_json)
-    if stats_json['wellnessStartTimeGmt'] and day["day_start_utc"] <= utc_now(): # the day has begun in the watch's zone (not the container's)
+    if stats_json.get('wellnessStartTimeGmt') and day["day_start_utc"] <= utc_now(): # the day has begun in the watch's zone (not the container's)
         points_list.append({
             "measurement":  "DailyStats",
             "time": daily_record_time(day, pytz.timezone("UTC").localize(datetime.strptime(stats_json['wellnessStartTimeGmt'], "%Y-%m-%dT%H:%M:%S.%f")).isoformat()),
@@ -1846,7 +1860,7 @@ def daily_fetch_write(date_str):
         else:
             logging.info(f"Refresh response is unknown!")
             time.sleep(5)
-    stats_json = garmin_obj.get_stats(date_str) # fetched once per date: DailyStats and the time zone of every date-level record
+    stats_json = fetch_stats(date_str) # fetched once per date: DailyStats and the time zone of every date-level record
     day = get_day_context(date_str, stats_json)
     if 'daily_avg' in FETCH_SELECTION:
         write_points_to_influxdb(get_daily_stats(date_str, stats_json, day))
@@ -1980,13 +1994,29 @@ def fetch_write_bulk(start_date_str, end_date_str):
 
 
 # %%
-def first_incomplete_date(start_date_str, end_date_str, fetched_days, last_watch_sync_time_UTC):
+MAX_FAILED_FETCHES_PER_DATE = 10 # a date that keeps failing leaves the live window after this many failed fetches in a row
+failed_fetches = {} # date -> failed fetches in a row, kept across live updates
+
+def first_incomplete_date(start_date_str, end_date_str, fetched_days, last_watch_sync_time_UTC, failures=None):
     """Oldest date of the fetched range that may still miss data, or the day after end_date_str if none.
 
     A date is complete once it was fetched with the watch's last upload at or after the end of that date
     in the watch's zone. If that end is unknown, D+1 12:00 UTC is used: the latest any zone's midnight can be.
+    A date missing from fetched_days failed to fetch and stays pending, until it has failed
+    MAX_FAILED_FETCHES_PER_DATE times in a row (counted in failures): then it is given up with a warning.
     """
+    failures = failed_fetches if failures is None else failures
+    for date_str in iter_days(start_date_str, end_date_str):
+        if date_str in fetched_days:
+            failures.pop(date_str, None)
+        else:
+            failures[date_str] = failures.get(date_str, 0) + 1
     for date_str in sorted(iter_days(start_date_str, end_date_str)):
+        if date_str not in fetched_days:
+            if failures[date_str] < MAX_FAILED_FETCHES_PER_DATE:
+                return date_str
+            logging.warning(f"Giving up on date {date_str} after {failures.pop(date_str)} failed fetches in a row - fetch it again with MANUAL_START_DATE")
+            continue
         day_end_utc = (fetched_days.get(date_str) or {}).get("day_end_utc") or (datetime.strptime(date_str, "%Y-%m-%d") + timedelta(days=1, hours=12)).replace(tzinfo=pytz.UTC)
         if last_watch_sync_time_UTC < day_end_utc:
             return date_str

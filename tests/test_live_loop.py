@@ -134,3 +134,23 @@ def test_steady_zone_fetches_the_same_dates_as_before(load_fetch, monkeypatch):
     run_loop(load_fetch, monkeypatch, garmin, influx, {})
     assert hr_dates_per_upload(garmin) == [["2026-01-10"], ["2026-01-10"], ["2026-01-11", "2026-01-10"], ["2026-01-11"], []]
     assert_last_hour_of_day_written(garmin, influx, "2026-01-10")
+
+
+def test_a_date_that_fails_to_fetch_stays_pending(load_fetch, monkeypatch):
+    # The first fetch after 10 Jan ended fails for 10 Jan (connection error after the library's retries):
+    # 10 Jan must be fetched again on the next upload, not counted as complete.
+    from garminconnect import GarminConnectConnectionError
+
+    class FailingOnce(LoopGarmin):
+        def get_heart_rates(self, date_str):
+            if date_str == "2026-01-10" and self.index == 2:
+                self._log("get_heart_rates", date_str, self.index)
+                raise GarminConnectConnectionError("Connection error: reset")
+            return super().get_heart_rates(date_str)
+
+    # The failing upload is after 11 Jan 12:00 UTC, the latest end any zone's 10 Jan can have.
+    uploads = [utc(2026, 1, 10, 8), utc(2026, 1, 10, 22, 30), utc(2026, 1, 11, 13), utc(2026, 1, 11, 15), utc(2026, 1, 11, 18)]
+    garmin, influx = FailingOnce(home_offset, uploads, SimClock(None)), InfluxRecorder(last_hr_time="2026-01-10T07:00:00Z")
+    run_loop(load_fetch, monkeypatch, garmin, influx, {})
+    assert "2026-01-10" in hr_dates_per_upload(garmin)[3], hr_dates_per_upload(garmin)
+    assert "2026-01-10T22:45:00+00:00" in {p["time"] for p in influx.measurement("HeartRateIntraday")}

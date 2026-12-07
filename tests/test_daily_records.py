@@ -232,3 +232,38 @@ def test_gear_stats_is_a_date_level_record(load_fetch):
     points = gf.get_gear_data(today, gf.get_day_context(today, gf.garmin_obj.get_stats(today)))  # as daily_fetch_write passes it
     assert [p["time"] for p in points] == ["2026-11-22T11:00:00+00:00"]  # 12:00 at UTC+1
     assert points[0]["fields"]["calendarDate"] == today and points[0]["fields"]["utcOffsetMinutes"] == 60
+
+
+def test_failed_dates_stay_pending_until_the_limit(load_fetch):
+    gf = load_fetch()
+    sync = dt.datetime(2026, 1, 12, 13, 0, tzinfo=UTC)
+    ctx = {"day_end_utc": dt.datetime(2026, 1, 11, 23, 0, tzinfo=UTC)}
+    failures = {}
+    # 10 Jan failed, 11 Jan fetched and complete: 10 Jan is the first pending date.
+    assert gf.first_incomplete_date("2026-01-10", "2026-01-11", {"2026-01-11": ctx}, sync, failures) == "2026-01-10"
+    assert failures == {"2026-01-10": 1}
+    for _ in range(gf.MAX_FAILED_FETCHES_PER_DATE - 2):
+        gf.first_incomplete_date("2026-01-10", "2026-01-11", {"2026-01-11": ctx}, sync, failures)
+    # The last allowed failure: given up, the window moves on.
+    assert gf.first_incomplete_date("2026-01-10", "2026-01-11", {"2026-01-11": ctx}, sync, failures) == "2026-01-12"
+    assert failures == {}
+    # A success clears the count.
+    failures = {"2026-01-10": 3}
+    gf.first_incomplete_date("2026-01-10", "2026-01-11", {"2026-01-10": ctx, "2026-01-11": ctx}, sync, failures)
+    assert failures == {}
+
+
+def test_an_empty_daily_summary_does_not_cost_the_date(load_fetch):
+    # garminconnect raises for an empty get_stats answer instead of returning it.
+    from garminconnect import GarminConnectConnectionError
+    influx = InfluxRecorder()
+    garmin = FakeGarminBase()
+
+    def no_summary(date_str):
+        raise GarminConnectConnectionError("No data received from server")
+    garmin.get_stats = no_summary
+    garmin.get_heart_rates = lambda date_str: {"heartRateValues": [[1_768_000_000_000, 60]]}
+    gf = load_fetch(env={"FETCH_SELECTION": "daily_avg,heartrate"}, garmin=garmin, influx=influx)
+    gf.daily_fetch_write("2026-01-10")
+    assert influx.measurement("HeartRateIntraday")
+    assert not influx.measurement("DailyStats")
